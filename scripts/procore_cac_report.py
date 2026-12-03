@@ -1,5 +1,5 @@
 """
-Procore CAC Variance Breakdown, all projects -> password-protected Excel workbook
+Procore CAC Variance Breakdown, all projects -> Excel workbook
 (a Summary tab plus one tab per property)
 
 For every project in PROJECTS, reads the live budget view from the Procore Analytics Delta
@@ -14,13 +14,28 @@ Current CAC = Original Commitment + Adjustment Commitment + Buyout Commitment
 All dollar figures come from Procore's own budget view columns. The item
 lists (contracts, change events, PCOs) are supporting evidence.
 
+Each line is attributed to the change event behind it (directly, or through the
+owner PCO that references it), with that change event's description and change
+reason in the Why column and a link that opens it in Procore.
+
+Repeat and duplicate check: each scheduled run saves the lines it reported (encrypted
+with the Procore token, as a 90-day GitHub artifact). The next run flags any line whose
+change event, commitment or same code-and-amount was already reported in an earlier
+week, plus same-week possible duplicates (two change events with the same title, or two
+change events putting the same amount on one cost code). Flags appear in a column on
+each project tab and on a Flags tab.
+
 Public-repo safety: the log prints counts and names only, never amounts. The
 workbook itself is not password protected; it is attached to the run as an
 artifact that GitHub deletes after one day.
 """
 
+import base64
+import hashlib
+import html
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -51,6 +66,14 @@ ONLY_IDS = [int(x) for x in (os.environ.get("PROJECT_IDS") or "").replace(" ", "
 VIEW_ID = int(os.environ.get("VIEW_ID") or "736678")               # from the budget URL
 BASELINE_ID = (os.environ.get("BASELINE_SNAPSHOT_ID") or "").strip()
 OUT_DIR = os.environ.get("OUT_DIR") or "report"
+# Link that opens a change event in Procore. {project_id} and {change_event_id} are filled in.
+CE_URL = ((os.environ.get("CE_URL_TEMPLATE") or "").strip()
+          or "https://app.procore.com/{project_id}/project/change_events/events/{change_event_id}")
+DESC_MAX = 300   # characters of change event description shown in the Why column
+# Report history for the repeat check (see the workflow's "Get earlier reports" step)
+HISTORY_PATH = os.environ.get("CAC_HISTORY_PATH") or "history/cac_history.json.enc"
+RECORD_HISTORY = (os.environ.get("RECORD_HISTORY") or "").strip().lower() == "true"
+HISTORY_KEEP = 12   # weekly reports kept
 SCHEMA = "public"
 ET = ZoneInfo("America/New_York")
 
@@ -114,6 +137,46 @@ def as_int(x):
         return int(float(x))
     except (TypeError, ValueError):
         return None
+
+
+def clean_text(v):
+    """Plain text from a Procore text field (descriptions can hold HTML)."""
+    if v is None:
+        return ""
+    s = str(v)
+    if s.strip().lower() in ("", "nan", "none", "null", "nat"):
+        return ""
+    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
+    return " ".join(s.split())
+
+
+def pick(row, *names):
+    """First non-empty text among the named fields of a row (Series or dict)."""
+    if row is None or not len(row):
+        return ""
+    for n in names:
+        v = clean_text(row.get(n))
+        if v:
+            return v
+    return ""
+
+
+def ce_number(x):
+    """Change event number as shown in Procore ('033'), without a float tail."""
+    s = str(x if x is not None else "").strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".")[0]
+    return "" if s.lower() in ("", "nan", "none") else s
+
+
+def ce_key(x):
+    s = ce_number(x)
+    return s.lstrip("0") or s
+
+
+def sentence(s):
+    s = s.strip()
+    return s if not s or s.endswith((".", "!", "?", "…")) else s + "."
 
 
 # ------------------------------------------------------------ data access
@@ -304,7 +367,7 @@ def ce_bucket(scope, status):
 
 
 def owner_bucket(status):
-    return "Owner CO" if norm_status(status) in ("approved", "pending pricing") else "not in CAC"
+    return "Owner CO" if norm_status(status) in ("approved", "pending pricing", "pricing") else "not in CAC"
 
 
 def _lookup(df, key):
@@ -319,9 +382,30 @@ def _latest(*vals):
     return to_utc(pd.Series(list(vals), dtype=object)).max()
 
 
-def gather_evidence(d, since_by_wbs):
-    """Commitments, change events and owner PCOs on each cost code changed since its comparison date."""
+def gather_evidence(d, since_by_wbs, pid):
+    """Commitments, change events and owner PCOs on each cost code changed since its comparison date.
+    Change event and PCO items carry the change event behind them ("ce"), for attribution."""
     ev = {w: [] for w in since_by_wbs}
+
+    ces = _lookup(d["change_events"], "change_event_id")
+    by_number = {}
+    for k, e in ces.items():
+        key = ce_key(e.get("change_event_number"))
+        if key:
+            by_number.setdefault(key, k)
+
+    def ce_info(eid, line_row=None):
+        """The change event's number, title, description, reason and Procore link."""
+        eid = as_int(eid)
+        if eid is None:
+            return None
+        e = ces.get(eid, {})
+        number = ce_number(e.get("change_event_number") if len(e) else None) or str(eid)
+        title = pick(e, "title") or pick(line_row, "change_event_title")
+        desc = pick(e, "description", "change_event_description") or pick(line_row, "description")
+        reason = pick(e, "change_reason", "change_reason_name", "reason")
+        return {"id": eid, "ref": f"CE-{number}", "title": title, "desc": desc, "reason": reason,
+                "url": CE_URL.format(project_id=pid, change_event_id=eid)}
 
     def keep(w, upd):
         s0 = since_by_wbs.get(w)
@@ -340,9 +424,9 @@ def gather_evidence(d, since_by_wbs):
         ev[w].append({"ref": ref or ("PO" if "purchase" in str(ctype).lower() else "Subcontract"),
                       "title": str((c.get("title") if len(c) else "") or r.get("description") or ""),
                       "status": norm_status(status).title(), "bucket": commitment_bucket(ctype, status),
-                      "amount": num(r.get("extended_amount")) or num(r.get("total_amount"))})
+                      "amount": num(r.get("extended_amount")) or num(r.get("total_amount")),
+                      "family": "commitment", "ce": None})
 
-    ces = _lookup(d["change_events"], "change_event_id")
     for _, r in d["change_event_line_items"].iterrows():
         w = as_int(r.get("wbs_code_id"))
         e = ces.get(num(r.get("change_event_id")), {})
@@ -356,7 +440,8 @@ def gather_evidence(d, since_by_wbs):
                       "title": str((e.get("title") if len(e) else "") or r.get("change_event_title") or ""),
                       "status": f"{norm_status(status).title()}, {norm_status(scope) or 'scope ?'}",
                       "bucket": ce_bucket(scope, status),
-                      "amount": num(r.get("cost_rom")) or num(r.get("estimated_cost_amount"))})
+                      "amount": num(r.get("cost_rom")) or num(r.get("estimated_cost_amount")),
+                      "family": "change event", "ce": ce_info(r.get("change_event_id"), r)})
 
     pcos = _lookup(d["prime_contract_potential_change_orders"], "prime_contract_potential_change_order_id")
     for _, r in d["prime_contract_change_order_line_items"].iterrows():
@@ -366,10 +451,17 @@ def gather_evidence(d, since_by_wbs):
         if not keep(w, upd):
             continue
         status = (p.get("status") if len(p) else None) or r.get("status")
+        title = str((p.get("title") if len(p) else "") or r.get("description") or "")
+        # the change event behind this PCO: a linked ID if the share has one, else "CE #145" in the title
+        eid = as_int(r.get("change_event_id")) or (as_int(p.get("change_event_id")) if len(p) else None)
+        if eid is None:
+            m = re.search(r"\bCE\s*[#-]?\s*(\d+)", title, re.I)
+            eid = by_number.get(ce_key(m.group(1))) if m else None
         ev[w].append({"ref": f"PCO-{(p.get('potential_change_order_number') if len(p) else '') or '?'}",
-                      "title": str((p.get("title") if len(p) else "") or r.get("description") or ""),
+                      "title": title,
                       "status": norm_status(status).title(), "bucket": owner_bucket(status),
-                      "amount": num(r.get("extended_amount"))})
+                      "amount": num(r.get("extended_amount")),
+                      "family": "owner", "ce": ce_info(eid) if eid is not None else None})
 
     for w in ev:
         ev[w].sort(key=lambda i: -abs(i["amount"]))
@@ -428,6 +520,174 @@ def explain(line):
         top = max(drivers, key=lambda k: abs(drivers[k]))
         return SHORT.get(top, top), out
     return ("Reclassification" if moved else "Not traced"), out
+
+
+def attribute(line):
+    """Change events behind a line, most relevant first.
+
+    Only parts of Current CAC that moved count: change event parts (Internal, Pending,
+    Estimated COs) point to change events on the code; Owner CO points through the owner
+    PCO to the change event it references. Items that count in CAC today rank first."""
+    d = line["deltas"]
+    if d is None:
+        moved = {g for g, _ in GROUPS}
+    else:
+        moved = {g for g, comps in GROUPS if any(abs(d[k]) >= EPS for k in comps)}
+    if not moved & {"change event", "owner"}:
+        return [], moved
+    linked = [i for i in line["items"] if i.get("ce") and abs(i["amount"]) >= EPS]
+    cands = [i for i in linked if i["family"] in moved] or linked
+    in_cac = [i for i in cands if i["bucket"] != "not in CAC"]
+    cands = in_cac or cands
+    out, seen = [], set()
+    for i in sorted(cands, key=lambda i: -abs(i["amount"])):
+        if i["ce"]["id"] not in seen:
+            seen.add(i["ce"]["id"])
+            out.append(i["ce"])
+    return out, moved
+
+
+def why_text(line, ces, moved):
+    """The 'why' sentence: the change event, its description and reason, or why there is none."""
+    if ces:
+        p = ces[0]
+        s = sentence(f"Why: {p['ref']} {p['title']}".strip())
+        desc = p["desc"]
+        if desc and desc.lower() != p["title"].lower():
+            if len(desc) > DESC_MAX:
+                desc = desc[:DESC_MAX].rsplit(" ", 1)[0] + "…"
+            s += " " + sentence(desc)
+        if p["reason"]:
+            s += " " + sentence(f"Reason: {p['reason']}")
+        if len(ces) > 1:
+            more = "; ".join(f"{c['ref']} {c['title']}".strip() for c in ces[1:5])
+            if len(ces) > 5:
+                more += f"; +{len(ces) - 5} more"
+            s += " " + sentence(f"Also: {more}")
+        return s
+    if not moved & {"change event", "owner"}:
+        com = [i for i in line["items"] if i["family"] == "commitment" and abs(i["amount"]) >= EPS]
+        if com:
+            c = com[0]
+            return sentence(f"No change event: driven by commitment {c['ref']} {c['title'].strip()} "
+                            f"({c['status']})")
+        return "No change event: driven by a commitment change."
+    return (f"No change event found: no change event or PCO on this code changed since "
+            f"{line['since_label']}, so this change was likely entered before then.")
+
+
+# ------------------------------------------------------ repeats and duplicates
+
+def norm_title(t):
+    return re.sub(r"[^a-z0-9]+", " ", str(t or "").lower()).strip()
+
+
+def line_keys(l):
+    """Stable keys for what sits behind a line: its change events, else its owner PCOs or commitments."""
+    keys = {f"ce:{c['id']}": c["ref"] for c in l["ces"]}
+    if not keys:
+        for i in l["items"]:
+            if i["family"] in ("owner", "commitment") and i["bucket"] != "not in CAC" and abs(i["amount"]) >= EPS:
+                keys[f"{i['family']}:{i['ref']}"] = i["ref"]
+    return keys
+
+
+def find_duplicates(lines):
+    """Same-report checks: two change events with the same title, or two change events
+    putting the same amount on one cost code."""
+    seen_titles = {}
+    for l in lines:
+        for c in l["ces"]:
+            t = norm_title(c["title"])
+            if len(t) >= 8:
+                seen_titles.setdefault(t, {})[c["id"]] = c["ref"]
+    for l in lines:
+        for c in l["ces"]:
+            same = seen_titles.get(norm_title(c["title"]), {})
+            if len(same) > 1:
+                others = ", ".join(sorted(r for i, r in same.items() if i != c["id"]))
+                l["flags"].append(("Possible duplicate",
+                                   f"{c['ref']} and {others} have the same title. Check one is not a copy of the other."))
+                break
+        ces_items = [i for i in l["items"] if i.get("ce") and i["bucket"] != "not in CAC" and abs(i["amount"]) >= EPS]
+        done = set()
+        for a in ces_items:
+            for b in ces_items:
+                pair = tuple(sorted((a["ce"]["ref"], b["ce"]["ref"])))
+                if (a["ce"]["id"] != b["ce"]["id"] and abs(a["amount"] - b["amount"]) < 0.01
+                        and pair not in done):
+                    done.add(pair)
+                    l["flags"].append(("Possible duplicate",
+                                       f"{pair[0]} and {pair[1]} each put {money(a['amount'])} on this cost code. "
+                                       f"Check the same change was not entered twice."))
+
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    secret = os.environ.get("PROCORE_DS_TOKEN") or ""
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(("cac-history:" + secret).encode()).digest()))
+
+
+def load_history():
+    """Earlier reports, or (None, reason)."""
+    if not os.path.exists(HISTORY_PATH):
+        return None, "No earlier report on record yet, so repeats will be flagged starting with the next scheduled run."
+    try:
+        return json.loads(_fernet().decrypt(open(HISTORY_PATH, "rb").read())), None
+    except Exception:
+        return None, ("The earlier report history could not be read (the Procore token may have changed), "
+                      "so repeats were not checked. History starts fresh with this run.")
+
+
+def save_history(hist, reps, today):
+    hist = hist or {"version": 1, "reports": {}}
+    hist["reports"][today] = {"generated": datetime.now(timezone.utc).isoformat(), "projects": {
+        str(r["pid"]): {"name": r["project_name"], "lines": [
+            {"code": l["code"], "variance": round(l["variance"], 2), "keys": line_keys(l),
+             "snapshot": l["matched_snapshot"]} for l in r["lines"]]} for r in reps}}
+    for old in sorted(hist["reports"])[:-HISTORY_KEEP]:
+        del hist["reports"][old]
+    os.makedirs(os.path.dirname(HISTORY_PATH) or ".", exist_ok=True)
+    with open(HISTORY_PATH, "wb") as f:
+        f.write(_fernet().encrypt(json.dumps(hist).encode()))
+
+
+def check_repeats(reps, hist, today):
+    """Flag lines already reported in an earlier week. Returns the date compared against."""
+    earlier = sorted((k for k in (hist or {}).get("reports", {}) if k < today), reverse=True)
+    if not earlier:
+        return None
+    for r in reps:
+        for l in r["lines"]:
+            keys, flagged = line_keys(l), False
+            for day in earlier:
+                prior = hist["reports"][day]["projects"].get(str(r["pid"]), {}).get("lines", [])
+                label = datetime.strptime(day, "%Y-%m-%d").strftime("%b %d").replace(" 0", " ")
+                for pl in prior:
+                    if pl["code"] == l["code"] and abs(pl["variance"] - l["variance"]) < 1.0:
+                        msg = (f"The same {money(l['variance'])} on this cost code was already reported on {label}.")
+                        if pl.get("snapshot") and pl["snapshot"] == l["matched_snapshot"]:
+                            msg += (f" Procore is still comparing to the same snapshot ({pl['snapshot']}), "
+                                    f"so a new snapshot may not have been taken.")
+                        else:
+                            msg += " Check it is not being counted twice."
+                        l["flags"].insert(0, ("Repeat", msg))
+                        flagged = True
+                        break
+                if flagged:
+                    break
+                for pl in prior:
+                    shared = [lab for k, lab in keys.items() if k in pl.get("keys", {})]
+                    if shared:
+                        l["flags"].insert(0, ("Reported before",
+                                              f"{', '.join(shared)} was already reported on {label} "
+                                              f"({pl['code']}, {money(pl['variance'])}). Check this is a new "
+                                              f"change and not the same one again."))
+                        flagged = True
+                        break
+                if flagged:
+                    break
+    return earlier[0]
 
 
 def build_report(d, pid, name):
@@ -495,10 +755,14 @@ def build_report(d, pid, name):
             "matched_snapshot": str(match["snapshot_name"]) if match is not None else None,
             "items": []})
 
-    ev = gather_evidence(d, {l["wbs_code_id"]: l["since"] for l in lines})
+    ev = gather_evidence(d, {l["wbs_code_id"]: l["since"] for l in lines}, pid)
     for l in lines:
         l["items"] = ev.get(l["wbs_code_id"], [])
         l["driver"], l["explanation"] = explain(l)
+        l["ces"], moved = attribute(l)
+        l["why"] = why_text(l, l["ces"], moved)
+        l["flags"] = []
+    find_duplicates(lines)
     lines.sort(key=lambda l: -abs(l["variance"]))
 
     raw = None
@@ -543,7 +807,7 @@ def sheet_names(reps):
     return names
 
 
-def render_xlsx(reps, skipped, path):
+def render_xlsx(reps, skipped, path, history_note=""):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
@@ -600,9 +864,11 @@ def render_xlsx(reps, skipped, path):
     ws["A1"].font = title_f
     ws["A2"] = f"Procore data as of {et(refreshed)}  |  Generated {et(generated)}"
     ws["A2"].font = sub_f
-    cols = ["Project", "Job #", "Lines with variance", "Traced", "Increases", "Savings",
-            "Net CAC variance", "Latest snapshot in Procore data"]
-    header(ws, 4, cols, [34, 10, 11, 9, 16, 16, 17, 34])
+    ws["A3"] = history_note
+    ws["A3"].font = Font(name=F, size=9, bold=True, color="B54708")
+    cols = ["Project", "Job #", "Lines with variance", "Traced", "No change event", "Flagged", "Increases",
+            "Savings", "Net CAC variance", "Latest snapshot in Procore data"]
+    header(ws, 4, cols, [34, 10, 11, 9, 11, 9, 16, 16, 17, 34])
     row = 5
     for r in ordered:
         tab = names[r["pid"]]
@@ -614,38 +880,49 @@ def render_xlsx(reps, skipped, path):
         ws.cell(row=row, column=2, value=r["project_number"] or "").font = body_f
         ws.cell(row=row, column=3, value=f"=COUNTIF({rng},\"<>0\")-COUNTBLANK({rng})").font = xlink_f
         ws.cell(row=row, column=4, value=f"=COUNTIF('{tab}'!$G$6:$G${5 + n},\"Yes\")").font = xlink_f
-        ws.cell(row=row, column=5, value=f"=SUMIF({rng},\">0\")").font = xlink_f
-        ws.cell(row=row, column=6, value=f"=SUMIF({rng},\"<0\")").font = xlink_f
-        ws.cell(row=row, column=7, value=f"=SUM({rng})").font = bold_f
-        ws.cell(row=row, column=8, value=(f"{ns['snapshot_name']}, {et(ns['snapshot_created'], '%b %d')}"
-                                         if ns is not None else "none")).font = body_f
-        for col in (5, 6, 7):
+        ws.cell(row=row, column=5, value=f"=COUNTIF('{tab}'!$P$6:$P${5 + n},\"None\")").font = xlink_f
+        ws.cell(row=row, column=6, value=f"=COUNTIF('{tab}'!$Q$6:$Q${5 + n},\"?*\")").font = bold_f
+        ws.cell(row=row, column=7, value=f"=SUMIF({rng},\">0\")").font = xlink_f
+        ws.cell(row=row, column=8, value=f"=SUMIF({rng},\"<0\")").font = xlink_f
+        ws.cell(row=row, column=9, value=f"=SUM({rng})").font = bold_f
+        ws.cell(row=row, column=10, value=(f"{ns['snapshot_name']}, {et(ns['snapshot_created'], '%b %d')}"
+                                          if ns is not None else "none")).font = body_f
+        for col in (7, 8, 9):
             ws.cell(row=row, column=col).number_format = VAR
         if (row - 5) % 2 == 1:
-            for col in range(1, 9):
+            for col in range(1, 11):
                 ws.cell(row=row, column=col).fill = PatternFill("solid", fgColor=ZEBRA)
         row += 1
     for name, reason in skipped:
         ws.cell(row=row, column=1, value=name).font = body_f
-        ws.cell(row=row, column=8, value=f"Not included: {reason}").font = note_f
+        ws.cell(row=row, column=10, value=f"Not included: {reason}").font = note_f
         row += 1
     last = row - 1
     ws.cell(row=row, column=1, value="Total").font = bold_f
     ws.cell(row=row, column=3, value=f"=SUM(C5:C{last})").font = bold_f
     ws.cell(row=row, column=4, value=f"=SUM(D5:D{last})").font = bold_f
-    for col in (5, 6, 7):
+    ws.cell(row=row, column=5, value=f"=SUM(E5:E{last})").font = bold_f
+    ws.cell(row=row, column=6, value=f"=SUM(F5:F{last})").font = bold_f
+    for col in (7, 8, 9):
         cl = get_column_letter(col)
         cell = ws.cell(row=row, column=col, value=f"=SUM({cl}5:{cl}{last})")
         cell.font, cell.number_format = bold_f, VAR
-    for col in range(1, 9):
+    for col in range(1, 11):
         ws.cell(row=row, column=col).border = top_rule
-    color_rule(ws, f"E5:G{row}")
+    color_rule(ws, f"G5:I{row}")
+    from openpyxl.formatting.rule import CellIsRule
+    ws.conditional_formatting.add(f"F5:F{row}", CellIsRule(operator="greaterThan", formula=["0"],
+                                  font=Font(color="B54708", bold=True), fill=PatternFill("solid", fgColor="FEF0C7")))
     notes = [
         "Net CAC variance is Procore's own CAC Variance column (Current CAC minus Previous CAC), read from the live budget.",
         f"Budget view {VIEW_ID} is not in Procore's Analytics data, so figures come from view 299759 "
         f"('Eric's Report with Buyout - Change Events'), which has the same CAC columns." if any(r["view_note"] for r in reps) else "",
         "Traced = lines whose comparison point matches a saved snapshot, so the change in each CAC part can be shown. "
         "Untraced lines show Procore's variance and the items that changed recently, but not the part-by-part change.",
+        "No change event = lines with no change event behind them: commitment-only changes, or changes "
+        "entered before the comparison point. On each project tab, click a CE number to open it in Procore.",
+        "Flagged = lines already reported in an earlier week, or possible duplicates within this week. "
+        "The Flags tab lists them all.",
         "Click a project name to open its tab. Totals on this tab are formulas that read each project tab.",
     ]
     rr = row + 2
@@ -655,10 +932,49 @@ def render_xlsx(reps, skipped, path):
             rr += 1
     ws.freeze_panes = "A5"
 
+    # ---------------- Flags tab: every repeat or possible duplicate in one list
+    fl = wb.create_sheet("Flags")
+    fl["A1"] = "Repeats and Possible Duplicates"
+    fl["A1"].font = title_f
+    fl["A2"] = history_note or "Lines already reported in an earlier week, and possible duplicates within this week."
+    fl["A2"].font = sub_f
+    fl["A3"] = "← Summary"
+    fl["A3"].hyperlink, fl["A3"].font = "#'Summary'!A1", Font(name=F, size=8, color=NAVY, underline="single")
+    header(fl, 5, ["Project", "Cost code", "CAC variance", "Flag", "Detail", "Change event"], [30, 12, 15, 17, 90, 14])
+    frow = 6
+    for r in ordered:
+        for i, l in enumerate(r["lines"]):
+            for kind, text in l["flags"]:
+                c = fl.cell(row=frow, column=1, value=r["project_name"])
+                c.hyperlink, c.font = f"#'{names[r['pid']]}'!A{6 + i}", link_f
+                fl.cell(row=frow, column=2, value=l["code"]).font = bold_f
+                v = fl.cell(row=frow, column=3, value=l["variance"])
+                v.font, v.number_format = body_f, VAR
+                fl.cell(row=frow, column=4, value=kind).font = Font(name=F, size=9, bold=True, color="B54708")
+                fl.cell(row=frow, column=5, value=text).font = body_f
+                if l["ces"]:
+                    ce = fl.cell(row=frow, column=6, value=l["ces"][0]["ref"])
+                    ce.hyperlink = l["ces"][0]["url"]
+                    ce.font = Font(name=F, size=9, bold=True, color="175CD3", underline="single")
+                for cc in range(1, 7):
+                    fl.cell(row=frow, column=cc).alignment = wrap
+                frow += 1
+    if frow == 6:
+        fl.cell(row=6, column=1, value="No repeats or possible duplicates found.").font = note_f
+    else:
+        color_rule(fl, f"C6:C{frow - 1}")
+        fl.auto_filter.ref = f"A5:F{frow - 1}"
+    fl.freeze_panes = "A6"
+
     # ---------------- one tab per project
-    widths = [12, 26, 15, 15, 15, 13, 8] + [13] * 7 + [60, 70]
+    widths = [12, 26, 15, 15, 15, 13, 8] + [13] * 7 + [75, 14, 45, 70]
     labels = (["Cost code", "Description", "Current CAC", "Previous CAC", "CAC variance", "Driver", "Traced"]
-              + [f"{PART_SHORT[k]} change" for k in COMPONENTS] + ["Why", "Items behind it"])
+              + [f"{PART_SHORT[k]} change" for k in COMPONENTS]
+              + ["Why", "Change event", "Repeat / duplicate check", "Items behind it"])
+    flag_f = Font(name=F, size=9, bold=True, color="B54708")
+    flag_fill = PatternFill("solid", fgColor="FEF0C7")
+    ce_link_f = Font(name=F, size=9, bold=True, color="175CD3", underline="single")
+    none_f = Font(name=F, size=9, bold=True, color="B54708")
     for r in ordered:
         ws = wb.create_sheet(names[r["pid"]])
         ws["A1"] = r["project_name"] + (f"  ({r['project_number']})" if r["project_number"] else "")
@@ -692,18 +1008,31 @@ def render_xlsx(reps, skipped, path):
                 if l["deltas"] is not None and abs(l["deltas"][comp]) >= EPS:
                     cell.value = round(l["deltas"][comp], 2)
                 cell.number_format, cell.font, cell.alignment = VAR, body_f, top
-            ws.cell(row=rw, column=15, value=" ".join(l["explanation"])).alignment = wrap
+            ws.cell(row=rw, column=15, value=" ".join(l["explanation"]) + "\n" + l["why"]).alignment = wrap
+            cec = ws.cell(row=rw, column=16)
+            if l["ces"]:
+                cec.value = l["ces"][0]["ref"] + (f" (+{len(l['ces']) - 1})" if len(l["ces"]) > 1 else "")
+                cec.hyperlink = l["ces"][0]["url"]
+                cec.font = ce_link_f
+            else:
+                cec.value, cec.font = "None", none_f
+            cec.alignment = top
             items = "\n".join(f"{i_['ref']}  {i_['title'][:70]}  |  {i_['status']}  |  "
                               f"{i_['bucket'] if i_['bucket'] != 'not in CAC' else 'not in CAC'}  |  {money(i_['amount'])}"
                               for i_ in l["items"][:8])
             if len(l["items"]) > 8:
                 items += f"\n+{len(l['items']) - 8} more"
-            ws.cell(row=rw, column=16, value=items or "No items on this code changed recently.").alignment = wrap
-            for c in (15, 16):
+            ws.cell(row=rw, column=18, value=items or "No items on this code changed recently.").alignment = wrap
+            for c in (15, 18):
                 ws.cell(row=rw, column=c).font = body_f
             if i % 2 == 1:
-                for c in range(1, 17):
+                for c in range(1, 19):
                     ws.cell(row=rw, column=c).fill = PatternFill("solid", fgColor=ZEBRA)
+            fc = ws.cell(row=rw, column=17)
+            fc.alignment = wrap
+            if l["flags"]:
+                fc.value = "\n".join(f"{k.upper()}: {t}" for k, t in l["flags"])
+                fc.font, fc.fill = flag_f, flag_fill
         n = max(len(lines), 1)
         tr = 6 + n
         ws.cell(row=tr, column=1, value="Total").font = bold_f
@@ -711,16 +1040,17 @@ def render_xlsx(reps, skipped, path):
             cl = get_column_letter(c)
             cell = ws.cell(row=tr, column=c, value=f"=SUM({cl}6:{cl}{5 + n})")
             cell.font, cell.number_format = bold_f, (PLAIN if c in (3, 4) else VAR)
-        for c in range(1, 17):
+        for c in range(1, 19):
             ws.cell(row=tr, column=c).border = top_rule
         color_rule(ws, f"E6:E{tr}")
         color_rule(ws, f"H6:N{tr}")
         ws.cell(row=tr + 2, column=1,
                 value="Previous CAC = Current CAC minus CAC Variance. Part changes are shown only for traced lines; "
-                      "for those, the seven part changes add up to the CAC variance.").font = note_f
+                      "for those, the seven part changes add up to the CAC variance. Change event: click to open "
+                      "it in Procore (approvals, comments, attachments); (+n) means n more are listed in Why.").font = note_f
         ws.freeze_panes = "C6"
         if lines:
-            ws.auto_filter.ref = f"A5:P{5 + n}"
+            ws.auto_filter.ref = f"A5:R{5 + n}"
 
         # optional raw data block for this project
         if r.get("raw"):
@@ -777,15 +1107,30 @@ def main():
         reps.append(rep)
         traced = sum(1 for l in rep["lines"] if l["traced"])
         print(f"   {name:<40} view {rep['view_id']}, {rep['mode']} variance, "
-              f"{len(rep['lines'])} lines ({traced} traced), "
+              f"{len(rep['lines'])} lines ({traced} traced, "
+              f"{sum(1 for l in rep['lines'] if l['ces'])} tied to a change event), "
               f"{sum(len(l['items']) for l in rep['lines'])} items")
     if not reps:
         sys.exit("No project produced a report.")
 
+    today = f"{datetime.now(ET):%Y-%m-%d}"
+    hist, note = load_history()
+    compared = check_repeats(reps, hist, today) if hist else None
+    if hist and not compared:
+        note = "No earlier week on record yet, so repeats will be flagged starting with the next scheduled run."
+    if compared:
+        note = (f"Checked for repeats against earlier reports (most recent: "
+                f"{datetime.strptime(compared, '%Y-%m-%d'):%b %d, %Y}).")
+    print(f"\nRepeat check: {note}")
+    print(f"   {sum(len(l['flags']) for r in reps for l in r['lines'])} flags")
+
     os.makedirs(OUT_DIR, exist_ok=True)
-    final = os.path.join(OUT_DIR, f"CAC_Variance_All_Projects_{datetime.now(ET):%Y-%m-%d}.xlsx")
-    render_xlsx(reps, skipped, final)
+    final = os.path.join(OUT_DIR, f"CAC_Variance_All_Projects_{today}.xlsx")
+    render_xlsx(reps, skipped, final, note)
     print(f"\n{len(reps)} projects in report, {len(skipped)} skipped. Wrote {final}")
+    if RECORD_HISTORY:
+        save_history(hist, reps, today)
+        print(f"Saved this report to history ({HISTORY_PATH}, encrypted)")
 
 
 if __name__ == "__main__":
