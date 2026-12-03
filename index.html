@@ -15637,7 +15637,8 @@ egInitAuth();
   /* ── Wheel / trackpad ── */
   window.addEventListener('wheel', e => {
     if (isPhone()) return;                                 // phones: native scroll + table lock
-    if (ownsItsScroll(e.target)) return;                   // let the dropdown scroll    const t = ctx();
+    if (ownsItsScroll(e.target)) return;                   // let the dropdown scroll
+    const t = ctx();
     if (!t) return;
     if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;   // leave X to the table
 
