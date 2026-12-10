@@ -17916,5 +17916,570 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 })();
 </script>
 
+<!-- ==========================================================
+     THIS WEEK, IN BRIEF — summary card at the top of every page
+     (same card as the Asset Management Dashboard). Additive only.
+========================================================== -->
+<style id="egStoryStyles">
+/* ============================================================
+   THE STORY — a short briefing at the top of every page.
+   Same card as the Asset Management Dashboard: tinted, with an
+   accent edge, so it reads as a briefing, not another data card.
+   ============================================================ */
+.ap-story { position: relative; border-radius: 18px; padding: 1.15rem 1.5rem 1.2rem 1.75rem; overflow: hidden;
+            background: linear-gradient(120deg, #e6f1fa 0%, #f1f7fc 55%, #fbfdff 100%); border: 1px solid #cde1f1;
+            box-shadow: 0 1px 2px rgba(16, 42, 67, 0.04), 0 6px 18px -10px rgba(0, 112, 185, 0.25); color: var(--secondary, #333e4e); }
+/* the same lift on hover as every other section; off on phones, like theirs */
+.ap-story { transition: transform 0.2s ease; }
+.ap-story:hover { transform: translateY(-4px); }
+@media (max-width: 900px) { .ap-story:hover { transform: none !important; } }
+.ap-story::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: linear-gradient(180deg, var(--primary, #0070b9), #4aa3dd); }
+.ap-story-head { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem 0.7rem; margin-bottom: 0.55rem; }
+.ap-story-badge { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.22rem 0.6rem 0.22rem 0.5rem; border-radius: 999px;
+                  background: var(--primary, #0070b9); color: #fff; font-size: 0.7rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.ap-story-topic { font-weight: 700; font-size: 0.95rem; color: var(--secondary, #333e4e); }
+.ap-story-flag { font-size: 0.7rem; font-weight: 700; color: #8a5a14; background: #fbefd9; border: 1px solid #f0d9ae; border-radius: 999px; padding: 0.12rem 0.5rem; }
+.ap-story-page { margin: 0 0 1.5rem; }
+.ap-story-page[hidden] { display: none; }
+.ap-story-date { margin-left: auto; font-size: 0.76rem; color: #5f7187; }
+.ap-story-lede { margin: 0 0 0.55rem; font-size: 1rem; line-height: 1.55; max-width: 100ch; }
+.ap-story-pts { margin: 0; padding: 0; list-style: none; columns: 2; column-gap: 2.25rem; }
+.ap-story-pts li { position: relative; break-inside: avoid; padding: 0.28rem 0 0.28rem 1.05rem; font-size: 0.88rem; line-height: 1.5; color: #3d4a5c; }
+.ap-story-pts li::before { content: ""; position: absolute; left: 0.1rem; top: 0.78rem; width: 6px; height: 6px; border-radius: 50%; background: var(--primary, #0070b9); opacity: 0.75; }
+.ap-story strong { color: var(--secondary, #333e4e); font-weight: 700; }
+@media (max-width: 1100px) { .ap-story-pts { columns: 1; } }
+@media (max-width: 900px) {
+  .ap-story { padding: 1rem 1.05rem 1.05rem 1.3rem; border-radius: 16px; }
+  .ap-story-date { margin-left: 0; width: 100%; order: 3; }
+  .ap-story-lede { font-size: 0.95rem; }
+  .ap-story-pts li { font-size: 0.86rem; }
+}
+</style>
+<script>
+/* ============================================================
+   THE STORY: a short read of where things stand, at the top of
+   every page (cover, each project, Portfolio Summary, DVP).
+   It reads the live cards on the page itself, so it can never
+   disagree with them, and it rebuilds as each card's data
+   arrives. It never narrates a card that still holds the
+   previous project's figures.
+   Additive only: no existing card, loader or layout changes.
+   ============================================================ */
+(function EGStory() {
+  "use strict";
+  if (typeof projects === "undefined" || typeof stateSelector === "undefined" || typeof selector === "undefined") {
+    console.warn("[EG story] Dashboard script not found; summaries disabled.");
+    return;
+  }
+
+  /* ---------------- small helpers ---------------- */
+  const esc = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+  const b = s => `<strong>${s}</strong>`;
+  const txt = el => (el ? el.textContent : "").replace(/\s+/g, " ").trim();
+  const fin = v => typeof v === "number" && isFinite(v);
+  const blank = s => { const t = String(s ?? "").trim(); return !t || t === "—" || t === "-" || /^n\/?a$/i.test(t) || /^#div\/0!?$/i.test(t) || /^tbd$/i.test(t); };
+  function num(s) {
+    if (blank(s)) return null;
+    let t = String(s).trim();
+    const neg = /^\(.*\)$/.test(t) || /^[−-]/.test(t);
+    t = t.replace(/[()$,%\s+−]/g, "").replace(/^-+/, "");
+    const m = /^(\d*\.?\d+)([kmb])?$/i.exec(t);
+    if (!m) return null;
+    const v = parseFloat(m[1]) * (m[2] ? { k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] : 1);
+    return neg ? -v : v;
+  }
+  function money(v) {
+    if (!fin(v)) return "—";
+    const a = Math.abs(v);
+    let s;
+    if (a >= 1e9) s = `$${(a / 1e9).toFixed(2)}B`;
+    else if (a >= 1e6) s = `$${(a / 1e6).toFixed(2)}M`;
+    else if (a >= 1e5) s = `$${Math.round(a / 1e3)}K`;
+    else s = `$${Math.round(a).toLocaleString("en-US")}`;
+    return (v < 0 && Math.round(a) !== 0 ? "−\u2060" : "") + s;     // word joiner: the sign never wraps away from its number
+  }
+  const sgn = v => !fin(v) ? "—" : Math.round(v) === 0 ? "$0" : `${v > 0 ? "+\u2060" : "−\u2060"}${money(Math.abs(v))}`;
+  const int = v => fin(v) ? Math.round(v).toLocaleString("en-US") : "—";
+  const pct1 = v => fin(v) ? `${v.toFixed(1)}%` : "—";
+  const n_ = (n, w, ws) => `${int(n)} ${Math.round(n) === 1 ? w : (ws || w + "s")}`;
+  const listAnd = a => a.length <= 1 ? (a[0] || "") : a.length === 2 ? `${a[0]} and ${a[1]}` : `${a.slice(0, -1).join(", ")} and ${a[a.length - 1]}`;
+  const more = (a, max, f) => { const shown = a.slice(0, max).map(f); if (a.length > max) shown.push(`${int(a.length - max)} more`); return listAnd(shown); };
+  const end = s => { s = String(s || "").trim(); return /[.!?]$/.test(s) ? s : s + "."; };
+  const trunc = (s, n) => { s = String(s || "").trim(); if (s.length <= n) return s; const cut = s.slice(0, n); const sp = cut.lastIndexOf(" "); return (sp > n * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:.-]+$/, "") + "…"; };
+  /* profit variance: positive is favorable */
+  const favor = v => v >= 0 ? `${money(v)} favorable` : `${money(-v)} unfavorable`;
+  /* CAC variance: negative lowers cost (savings), positive adds cost */
+  const cacDir = v => !fin(v) || Math.round(v) === 0 ? "no net change" : v > 0 ? `${money(v)} of added cost` : `${money(-v)} of savings`;
+  /* "23-005 - Emblem Mesa (EM)" → "Emblem Mesa" */
+  const jobName = s => { const t = String(s || "").replace(/^\s*\d{2}-\d{3}\s*[-–]\s*/, "").replace(/\s*\([A-Z]{2,5}\)\s*$/, "").trim(); return t || String(s || "").trim(); };
+
+  function parseDate(s) {
+    if (s === null || s === undefined) return null;
+    s = String(s).trim();
+    if (blank(s)) return null;
+    if (/^\d+(\.\d+)?$/.test(s)) {                      // Excel serial
+      const n = +s; if (n < 20000 || n > 80000) return null;
+      const d = new Date(1899, 11, 30); d.setDate(d.getDate() + Math.round(n)); return d;
+    }
+    let m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+    if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
+    m = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/.exec(s);
+    if (m) { let y = +m[3]; if (y < 100) y += 2000; return new Date(y, +m[1] - 1, +m[2]); }
+    return null;
+  }
+  const mdy = d => d ? `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}` : "—";
+  const today0 = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
+  const daysBetween = (a, c) => Math.round((c - a) / 86400000);
+
+  /* ---------------- reading the cards ---------------- */
+  function readTable(table) {
+    if (!table) return { head: [], rows: [] };
+    const hr = table.tHead && table.tHead.rows[table.tHead.rows.length - 1];
+    const head = hr ? [...hr.cells].map(c => txt(c).replace(/[▲▼]/g, "").trim()) : [];
+    const rows = [];
+    [...table.tBodies].forEach(tb => [...tb.rows].forEach(r => {
+      if (r.cells.length < 2) return;                    // divider rows
+      const cls = r.className || "";
+      const o = {
+        _tr: r, _label: txt(r.cells[0]),
+        _total: /excel-total/.test(cls), _sub: /excel-subtotal/.test(cls),
+        _section: /excel-section-header|ps-section-header/.test(cls) || !!r.querySelector("td[colspan]")
+      };
+      [...r.cells].forEach((c, i) => { o[head[i] || i] = txt(c); });
+      rows.push(o);
+    }));
+    return { head, rows };
+  }
+  const col = (head, re) => head.find(h => re.test(h));
+  const dataRows = t => t.rows.filter(r => !r._total && !r._sub && !r._section && r._label && r._label !== "—");
+  function pairs(table) {
+    const o = {};
+    if (!table) return o;
+    [...table.rows].forEach(r => { const th = r.querySelector("th"), td = r.querySelector("td"); if (th && td && txt(th)) o[txt(th)] = txt(td); });
+    return o;
+  }
+  /* Profit Summary / Weekly Variance cards: section → { construction, development, total } */
+  function profitCard(table) {
+    if (!table) return null;
+    const o = {}; let sec = "";
+    [...table.rows].forEach(r => {
+      if (r.classList.contains("excel-section-header")) { sec = txt(r).toLowerCase(); return; }
+      if (r.cells.length < 2) return;
+      const l = txt(r.cells[0]).toLowerCase(), v = num(txt(r.cells[1]));
+      const k = /total|weekly variance/.test(l) ? "total" : l;
+      (o[sec] = o[sec] || {})[k] = v;
+    });
+    return o;
+  }
+  const pick = (o, sec, k) => (o && o[sec] && fin(o[sec][k])) ? o[sec][k] : null;
+  const visible = el => !!(el && el.offsetParent !== null);
+  const pending = card => !!(card && card.querySelector(":scope > .entrata-pending-overlay"));
+  function badgeDates(cards) {
+    return cards.map(c => {
+      const bd = c && c.querySelector(".excel-card-badge");
+      const m = bd && bd.style.display !== "none" && /(\d{1,2}\/\d{1,2}\/\d{4})/.exec(txt(bd));
+      return m ? parseDate(m[1]) : null;
+    }).filter(Boolean);
+  }
+  function dateLine(dates, fallback) {
+    if (!dates.length) return fallback || "Read from the cards on this page";
+    const t = dates.map(d => d.getTime()), lo = new Date(Math.min(...t)), hi = new Date(Math.max(...t));
+    if (lo.getTime() === hi.getTime()) return `As of ${mdy(hi)}`;
+    const a = lo.getFullYear() === hi.getFullYear() ? `${lo.getMonth() + 1}/${lo.getDate()}` : mdy(lo);
+    return `Cards as of ${a} – ${mdy(hi)}`;
+  }
+
+  /* ---------------- the card (same markup as Asset Management) ---------------- */
+  const ICON = `<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.6 3.9 3.9 1.6-3.9 1.6L8 12.5 6.4 8.6 2.5 7l3.9-1.6z" fill="currentColor"/><circle cx="13" cy="12.5" r="1.3" fill="currentColor"/><circle cx="3.2" cy="13" r="0.9" fill="currentColor"/></svg>`;
+  function card(topic, lede, pts, flag, date) {
+    pts = (pts || []).filter(Boolean);
+    return `<div class="ap-story-in"><div class="ap-story-head"><span class="ap-story-badge">${ICON}This Week</span><span class="ap-story-topic">${esc(topic)}</span>${flag ? `<span class="ap-story-flag">${esc(flag)}</span>` : ""}<span class="ap-story-date">${esc(date || "")}</span></div>`
+      + `<p class="ap-story-lede">${lede}</p>${pts.length ? `<ul class="ap-story-pts">${pts.map(p => `<li>${p}</li>`).join("")}</ul>` : ""}</div>`;
+  }
+  function place(root, afterSel, html) {
+    let el = root.querySelector(":scope > .ap-story");
+    if (!html) { if (el) el.hidden = true; return; }
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "ap-story ap-story-page";
+      el.setAttribute("aria-label", "This week, in brief");
+      const head = root.querySelector(`:scope > ${afterSel}`);
+      if (head) head.after(el); else root.prepend(el);
+    }
+    el.hidden = false;
+    if (el.__html !== html) { el.__html = html; el.innerHTML = html; }
+  }
+
+  /* ============================================================
+     FRESHNESS: which cards hold figures for the page in view.
+     A navigation rewrites the page title first; from then on a
+     card counts only once its table or list has been rewritten.
+     ============================================================ */
+  const CARD_IDS = [
+    "coverProjectHealthSummaryCard", "coverCACVarianceOverviewCard", "coverPortfolioLeasingUpdateCard",
+    "projectHealthCard", "cashFlowCard", "priorProfitSummaryCard", "profitSummaryCard", "weeklyVarianceCard",
+    "gcProjectionsCard", "notesCard", "cacVarianceUpdateCard", "weeklyCACNotesCard", "scheduleVarianceUpdateCard",
+    "leasingCard", "weeklyLeasingPerformanceCard", "assetManagementCard"
+  ];
+  const CARD_SEL = CARD_IDS.map(id => `#${id}`).join(",");
+  let navId = 0;
+  let fresh = new Set(CARD_IDS);                 // at start-up the page in view is the only one loaded
+  const $ = id => document.getElementById(id);
+  const ok = id => fresh.has(id) && visible($(id));
+
+  /* Schedule Variance shows five rows until expanded, so keep the full list the card was given */
+  let svu = null;
+  if (typeof renderScheduleVarianceUpdateTable === "function") {
+    const orig = renderScheduleVarianceUpdateTable;
+    window.renderScheduleVarianceUpdateTable = function (rows, updatedAt, smartPmItems) {
+      try { svu = { rows: Array.isArray(rows) ? rows.slice() : [], updatedAt, spm: Array.isArray(smartPmItems) ? smartPmItems : [], nav: navId }; } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+  }
+
+  /* ============================================================
+     COVER — Full TGC Portfolio (brief: one-line lede, up to 5 points)
+     ============================================================ */
+  function coverStory() {
+    const pts = [];
+    let lede = "", loading = false;
+
+    /* Project Health Summary */
+    const ph = ok("coverProjectHealthSummaryCard") ? readTable($("coverProjectHealthSummaryTable")) : { head: [], rows: [] };
+    const cO = col(ph.head, /^Original Profit/i), cA = col(ph.head, /^Actual Profit/i), cV = col(ph.head, /^Total Variance( - CURRENT)?$/i),
+          cW = col(ph.head, /Weekly Change/i), cC = col(ph.head, /Remaining Contingency/i), cG = col(ph.head, /^GC Risk/i);
+    const P = dataRows(ph).map(r => ({ n: r._label, o: num(r[cO]), a: num(r[cA]), v: num(r[cV]), w: cW ? num(r[cW]) : null, c: num(r[cC]), g: num(r[cG]) }))
+      .filter(x => fin(x.a) && (Math.round(x.a) !== 0 || (fin(x.o) && Math.round(x.o) !== 0)));
+    const T = ph.rows.find(r => r._total);
+    const sum = k => P.reduce((s, x) => s + (fin(x[k]) ? x[k] : 0), 0);
+    const tot = (c, k) => (T && fin(num(T[c]))) ? num(T[c]) : sum(k);
+    if (P.length) {
+      const O = tot(cO, "o"), A = tot(cA, "a"), V = tot(cV, "v"), W = cW ? tot(cW, "w") : null;
+      lede = `${b(n_(P.length, "project"))}: actual profit ${b(money(A))} vs ${money(O)} original (${b(sgn(V))})${fin(W) ? (Math.abs(W) < 1 ? ", flat this week" : `, ${b(sgn(W))} this week`) : ""}.`;
+      if (cW) {
+        const mv = P.filter(x => fin(x.w) && Math.abs(x.w) >= 1);
+        const up = mv.filter(x => x.w > 0).sort((p, q) => q.w - p.w)[0], dn = mv.filter(x => x.w < 0).sort((p, q) => p.w - q.w)[0];
+        if (up || dn) pts.push(`Weekly movers: ${[up, dn].filter(Boolean).map(x => `${esc(x.n)} ${b(sgn(x.w))}`).join(", ")}.`);
+      }
+      const under = P.filter(x => fin(x.v) && x.v < -0.5).sort((p, q) => p.v - q.v);
+      if (under.length) pts.push(`${b(int(under.length))} below original profit; worst ${listAnd(under.slice(0, 2).map(x => `${esc(x.n)} ${sgn(x.v)}`))}.`);
+      const zero = P.filter(x => fin(x.c) && Math.round(x.c) === 0).length, C = tot(cC, "c"), G = tot(cG, "g");
+      if (fin(C)) pts.push(`Contingency ${b(money(C))} left${zero ? ` (${int(zero)} at zero)` : ""}${fin(G) ? `; GC risk ${money(G)}` : ""}.`);
+    }
+
+    /* CAC Variance Overview */
+    const cac = ok("coverCACVarianceOverviewCard") ? readTable($("coverCACVarianceOverviewTable")) : { head: [], rows: [] };
+    const kV = col(cac.head, /^CAC Variance/i), kB = col(cac.head, /^Buyout/i);
+    const J = dataRows(cac).map(r => ({ n: jobName(r._label), v: num(r[kV]), bo: num(r[kB]) }));
+    if (J.length) {
+      const TT = cac.rows.find(r => r._total), tv = TT && fin(num(TT[kV])) ? num(TT[kV]) : J.reduce((s, x) => s + (fin(x.v) ? x.v : 0), 0);
+      const top = J.filter(x => fin(x.v) && Math.abs(x.v) >= 0.5).sort((p, q) => Math.abs(q.v) - Math.abs(p.v))[0];
+      const moved = J.filter(x => fin(x.v) && Math.abs(x.v) >= 0.5).length;
+      pts.push(top ? `CAC: ${b(sgn(tv))} net across ${n_(moved, "job")}; largest ${esc(top.n)} ${sgn(top.v)}.` : "CAC: flat on every job.");
+      const low = J.filter(x => fin(x.bo) && x.bo < 95).sort((p, q) => p.bo - q.bo);
+      if (low.length) pts.push(`Buyout under 95% on ${b(int(low.length))}; lowest ${esc(low[0].n)} at ${Math.round(low[0].bo)}%.`);
+    }
+
+    /* Portfolio Leasing Update */
+    const lc = $("coverPortfolioLeasingUpdateCard");
+    if (lc && lc.classList.contains("cover-leasing-loading")) { loading = true; pts.push("Leasing: still loading from Entrata."); }
+    else if (ok("coverPortfolioLeasingUpdateCard")) {
+      const lt = readTable($("coverPortfolioLeasingUpdateTable"));
+      const kL = col(lt.head, /^Leased %/i), kO = col(lt.head, /^Occupied %/i);
+      const L = dataRows(lt).map(r => ({ n: r._label, l: num(r[kL]), raw: r[kL] })).filter(x => fin(x.l)).sort((p, q) => q.l - p.l);
+      const TL = lt.rows.find(r => r._total);
+      if (L.length) pts.push(`Leasing: ${b(TL && !blank(TL[kL]) ? esc(TL[kL]) : pct1(L.reduce((s, x) => s + x.l, 0) / L.length))} leased${TL && !blank(TL[kO]) ? `, ${esc(TL[kO])} occupied` : ""} on average; high ${esc(L[0].n)} ${esc(L[0].raw)}, low ${esc(L[L.length - 1].n)} ${esc(L[L.length - 1].raw)}.`);
+    }
+
+    if (!lede) {
+      if (!P.length && !J.length) return card("Portfolio Overview", "Reading this week's portfolio figures…", pts, "Still Loading", "");
+      lede = "Profit figures aren't on the page yet.";
+    }
+    const dates = badgeDates(["coverProjectHealthSummaryCard", "coverCACVarianceOverviewCard", "coverPortfolioLeasingUpdateCard"].filter(ok).map($));
+    return card("Portfolio Overview", lede, pts.slice(0, 6), loading ? "Still Loading" : "", dateLine(dates));
+  }
+
+  /* ============================================================
+     PROJECT PAGES (brief: one-line lede, the 5 most important points)
+     ============================================================ */
+  function projectStory(key) {
+    const name = (projects[key] && projects[key].name) || key;
+    const pts = [];                                    // [priority, text]; lower number = more important
+    let lede = "";
+
+    /* Profit */
+    const cur = ok("profitSummaryCard") ? profitCard($("profitSummaryTable")) : null;
+    const wk = ok("weeklyVarianceCard") ? profitCard($("weeklyVarianceTable")) : null;
+    const A = pick(cur, "actual profit", "total"), O = pick(cur, "original profit", "total"), V = pick(cur, "variance", "total");
+    const W = pick(wk, "actual profit", "total");
+    if (fin(A)) lede = `Actual profit ${b(money(A))}${fin(O) ? ` vs ${money(O)} original` : ""}${fin(V) ? ` (${b(sgn(V))})` : ""}${fin(W) ? (Math.abs(W) < 0.5 ? ", flat this week" : `, ${b(sgn(W))} this week`) : ""}.`;
+
+    /* CAC Variance Update */
+    if (ok("cacVarianceUpdateCard")) {
+      const t = readTable($("cacVarianceUpdateTable"));
+      const kV = col(t.head, /^CAC Variance/i), kD = col(t.head, /^Division/i), kX = col(t.head, /^Detail/i);
+      const items = dataRows(t).map(r => ({ d: r[kD], x: r[kX], v: num(r[kV]) })).filter(x => fin(x.v));
+      const T = t.rows.find(r => r._total), tv = T && fin(num(T[kV])) ? num(T[kV]) : items.reduce((s, x) => s + x.v, 0);
+      if (items.length) {
+        const top = items.slice().sort((p, q) => Math.abs(q.v) - Math.abs(p.v))[0], d = esc(blank(top.d) ? "unnamed item" : top.d) + (!blank(top.x) ? `, ${esc(trunc(top.x, 45).toLowerCase())}` : "");
+        pts.push([1, items.length === 1 ? `CAC: ${b(sgn(tv))} (${d}).` : `CAC: ${b(sgn(tv))} net over ${int(items.length)} items; largest ${d} ${sgn(top.v)}.`]);
+      } else pts.push([1, "CAC: no changes this period."]);
+    }
+
+    /* Potential Upcoming CAC Impacts (only when something is flagged) */
+    if (ok("weeklyCACNotesCard")) {
+      const t = readTable($("weeklyCACNotesTable"));
+      const kA = col(t.head, /^Amount/i);
+      const items = dataRows(t).map(r => ({ n: r._label, v: num(r[kA]) }));
+      const T = t.rows.find(r => r._total), tv = T && fin(num(T[kA])) ? num(T[kA]) : items.reduce((s, x) => s + (fin(x.v) ? x.v : 0), 0);
+      const lead = items.filter(x => fin(x.v) && Math.round(x.v) !== 0).sort((p, q) => Math.abs(q.v) - Math.abs(p.v))[0];
+      if (items.length) pts.push([4, `Upcoming CAC impacts: ${b(sgn(tv))} net over ${n_(items.length, "item")}${lead ? `, led by ${esc(lead.n)} ${sgn(lead.v)}` : ""}.`]);
+    }
+
+    /* Schedule Variance Update (full list, not just the five rows on screen) */
+    if (ok("scheduleVarianceUpdateCard")) {
+      let rows = null, spm = [];
+      if (svu && svu.nav === navId) { rows = svu.rows; spm = svu.spm; }
+      else rows = [...document.querySelectorAll("#schedule-variance-update-table-body tr")].map(tr => [...tr.cells].map(txt))
+        .filter(c => c.length >= 5 && !blank(c[0])).map(c => ({ buildingAmenity: c[0], currentDate: c[1], previousDate: c[2], variance: c[3] }));
+      rows = (rows || []).filter(r => r && !blank(r.buildingAmenity));
+      if (rows.length) {
+        const moved = rows.filter(r => { const v = num(r.variance); return fin(v) && v !== 0; });
+        const full = rows.find(r => /full schedule|final|substantial/i.test(r.buildingAmenity))
+          || rows.slice().sort((p, q) => ((parseDate(q.currentDate) || 0) - (parseDate(p.currentDate) || 0)))[0];
+        const fd = full && parseDate(full.currentDate);
+        let s = moved.length === 0 ? "Schedule: no slips"
+          : moved.length === 1 ? `Schedule: ${esc(moved[0].buildingAmenity)} moved (variance ${esc(String(moved[0].variance).trim())})`
+          : `Schedule: ${b(int(moved.length))} milestones moved, incl. ${listAnd(moved.slice(0, 2).map(r => `${esc(r.buildingAmenity)} (${esc(String(r.variance).trim())})`))}`;
+        if (fd) {
+          s += `; finish ${b(mdy(fd))}`;
+          const f = spm.find(i => String(i && i.name || "").trim().toLowerCase() === String(full.buildingAmenity).trim().toLowerCase());
+          const sd = f && parseDate(f.forecastedCompletion);
+          if (sd && daysBetween(fd, sd) > 0) s += `, SmartPM ${b(mdy(sd))}`;
+        }
+        pts.push([moved.length ? 2 : 3, end(s)]);
+      }
+    }
+
+    /* Budget: contingency + billed */
+    const bud = [];
+    if (ok("projectHealthCard")) {
+      const t = readTable($("projectHealthTable"));
+      const kR = col(t.head, /remaining/i) || t.head[t.head.length - 1];
+      const row = re => t.rows.find(r => re.test(r._label));
+      const c = row(/^contingency/i), g = row(/^gc risk/i);
+      const cv = c ? num(c[kR]) : null, gv = g ? num(g[kR]) : null;
+      if (fin(cv)) bud.push(Math.round(cv) === 0 ? "Contingency used up" : `Contingency ${b(money(cv))} left`);
+      if (fin(gv) && Math.round(gv) !== 0) bud.push(`GC risk ${money(gv)}`);
+    }
+    if (ok("cashFlowCard")) {
+      const t = readTable($("cashFlowTable"));
+      const gt = t.rows.find(r => /^grand total/i.test(r._label)), kP = col(t.head, /% Billed/i), kB = col(t.head, /Balance to Bill/i);
+      const pb = gt ? num(gt[kP]) : null, bb = gt ? num(gt[kB]) : null;
+      if (fin(pb)) bud.push(pb >= 99.995 ? "fully billed" : `${esc(gt[kP])} billed${fin(bb) ? ` (${money(bb)} to go)` : ""}`);
+    }
+    if (bud.length) pts.push([3, end(bud.join(bud.length > 2 ? ", " : "; ").replace(/, ([^,]*)$/, "; $1"))]);
+
+    /* Asset Management Tracker */
+    const amCard = $("assetManagementCard");
+    if (ok("assetManagementCard") && !pending(amCard)) {
+      const a = pairs(amCard.querySelector("table"));
+      const est = a["Estimated Construction Completion"], cd = num(a["Contingency Days: Prime Contract"]), bd = num(a["Buffer Days: Bank Completion Requirement"]), mat = a["Bank Maturity Date"];
+      if (!blank(est)) {
+        const parts = [];
+        if (fin(cd)) parts.push(cd < 0 ? `${b(`${int(-cd)} days past`)} prime` : cd === 0 ? "on prime" : `${int(cd)} days ahead of prime`);
+        if (fin(bd)) parts.push(bd < 0 ? `${b(`${int(-bd)} days past`)} bank deadline` : `${int(bd)} days inside bank deadline`);
+        const ad = badgeDates([amCard])[0], newest = badgeDates(["projectHealthCard", "cashFlowCard", "cacVarianceUpdateCard", "scheduleVarianceUpdateCard"].filter(ok).map($));
+        const stale = ad && newest.length && daysBetween(ad, new Date(Math.max(...newest.map(d => d.getTime())))) > 30;
+        pts.push([(fin(cd) && cd < 0) || (fin(bd) && bd < 0) ? 2 : 5, `Completion ${b(esc(est))}${parts.length ? `: ${parts.join(", ")}` : ""}${!blank(mat) ? `; loan matures ${esc(mat)}` : ""}${stale ? ` (tracker ${mdy(ad)})` : ""}.`]);
+      }
+    }
+
+    /* Leasing (only once leasing has started) */
+    const lCard = $("leasingCard"), wCard = $("weeklyLeasingPerformanceCard");
+    if (ok("leasingCard") && !pending(lCard)) {
+      const l = pairs(lCard.querySelector("table"));
+      if (!blank(l["Leased %"])) {
+        let s = `Leasing: ${b(esc(l["Leased %"]))} leased, ${esc(l["Occupied %"] || "—")} occupied`;
+        if (ok("weeklyLeasingPerformanceCard") && !pending(wCard)) {
+          const w = pairs(wCard.querySelector("table")), ld = num(w["New Leads"]), lz = num(w["Leases Completed"]);
+          if (fin(lz)) s += `; ${fin(ld) && ld > 0 ? `${int(ld)} leads and ` : ""}${n_(lz, "lease")} last week`;
+        }
+        pts.push([3, end(s)]);
+      }
+    }
+
+    /* GC Projections */
+    if (ok("gcProjectionsCard")) {
+      const r = document.querySelector("#gcProjectionsTable tbody tr"), c = r ? [...r.cells].map(txt) : [];
+      if (c.length >= 4 && c.some(x => !blank(x))) {
+        const mo = num(c[1]), fd = parseDate(c[2]);
+        if (fin(mo) && mo < 0) pts.push([6, `GC: estimated finish ${mdy(fd)} has passed.`]);
+        else if (fin(mo)) pts.push([6, `GC: ${esc(c[1])} months left${fd ? `, finish ${mdy(fd)}` : ""}.`]);
+      }
+    }
+
+    /* Health Notes & Updates */
+    if (ok("notesCard")) {
+      const note = [...document.querySelectorAll("#healthNotesList li")].map(txt).find(t => t && !blank(t) && !/^no updates currently available$/i.test(t));
+      if (note) pts.push([7, `Note: ${esc(end(trunc(note, 80)))}`]);
+    }
+
+    /* the five most important, kept in reading order */
+    const keep = pts.map((p, i) => ({ p: p[0], i, t: p[1] })).sort((x, y) => x.p - y.p || x.i - y.i).slice(0, 6).sort((x, y) => x.i - y.i).map(x => x.t);
+    const profitIn = fresh.has("profitSummaryCard");
+    const loading = !!document.getElementById("projectLoadingOverlay") || !profitIn;
+    if (!lede) {
+      if (!profitIn) {
+        if (!keep.length) return card("Overview", `Reading this week's figures for ${b(esc(name))}…`, [], "Still Loading", "");
+        lede = "Profit figures are still loading.";
+      } else lede = keep.length ? "No profit summary on file yet." : `No construction figures are on file for ${b(esc(name))} yet.`;
+    }
+    const dates = badgeDates(["projectHealthCard", "cashFlowCard", "cacVarianceUpdateCard", "weeklyCACNotesCard", "scheduleVarianceUpdateCard"].filter(ok).map($));
+    return card("Overview", lede, keep, loading ? "Still Loading" : "", dateLine(dates));
+  }
+
+  /* ============================================================
+     PORTFOLIO SUMMARY PAGE (brief: one-line lede, up to 5 points)
+     ============================================================ */
+  function portfolioStory() {
+    const pts = [], T0 = today0();
+    let lede = "";
+
+    const pt = $("portfolioSummaryTable");
+    const head = pt && pt.tHead ? [...pt.tHead.rows[0].cells].map(txt) : [];
+    const ci = re => head.findIndex(h => re.test(h));
+    const iU = ci(/^Units$/i), iT = ci(/^TDC$/i), iL = ci(/^LTC %/i), iC = ci(/^Completion$/i), iBM = ci(/^Bank Maturity Date/i);
+    const secs = [];
+    if (pt) [...pt.querySelectorAll("tbody.ps-section-body")].forEach(tb => {
+      const h = tb.querySelector("tr.ps-section-header"), name = h ? txt(h.cells[0]).replace(/^[−+]\s*/, "") : "";
+      const props = [...tb.querySelectorAll("tr.ps-property-row")].map(r => [...r.cells].map(txt)).filter(c => iU < 0 || !blank(c[iU]) || !blank(c[iT]));
+      const sub = tb.querySelector("tr.excel-subtotal");
+      secs.push({ name, props, sub: sub ? [...sub.cells].map(txt) : [] });
+    });
+    const gt = pt && pt.querySelector("tr.excel-total"), g = gt ? [...gt.cells].map(txt) : [];
+    const nProps = secs.reduce((s, x) => s + x.props.length, 0);
+    if (nProps) {
+      lede = `${b(n_(nProps, "property", "properties"))}, ${b(`${esc(g[iU] || "—")} units`)} and ${b(money(num(g[iT])))} TDC.`;
+      const con = secs.find(s => /construction/i.test(s.name));
+      if (con && con.sub.length) pts.push(`Construction: ${int(con.props.length)} projects, ${esc(con.sub[iU])} units, ${money(num(con.sub[iT]))} TDC${!blank(con.sub[iL]) ? `, ${esc(con.sub[iL])} LTC` : ""}.`);
+      const live = secs.filter(s => !/dispositioned/i.test(s.name)).flatMap(s => s.props);
+      const soon = live.map(c => ({ n: c[0], d: parseDate(c[iC]) })).filter(x => x.d && x.d >= T0 && daysBetween(T0, x.d) <= 183).sort((p, q) => p.d - q.d);
+      if (soon.length) pts.push(`Next completions: ${listAnd(soon.slice(0, 2).map(x => `${esc(x.n)} ${b(mdy(x.d))}`))}${soon.length > 2 ? ` (${int(soon.length)} within 6 months)` : ""}.`);
+      const mats = live.map(c => ({ n: c[0], d: parseDate(c[iBM]) })).filter(x => x.d);
+      const next = mats.filter(x => x.d >= T0 && daysBetween(T0, x.d) <= 365).sort((p, q) => p.d - q.d), past = mats.filter(x => x.d < T0).length;
+      if (next.length || past) pts.push(`Maturities: ${next.length ? `${b(int(next.length))} within 12 months, first ${esc(next[0].n)} ${mdy(next[0].d)}` : "none within 12 months"}${past ? `; ${b(int(past))} already past` : ""}.`);
+    }
+
+    const ds = readTable($("developmentSummaryTable")), D = dataRows(ds);
+    if (D.length) {
+      const DT = ds.rows.find(r => r._total) || {};
+      const kB = col(ds.head, /^Total Devp/i), kE = col(ds.head, /^Common Equity/i), kDD = col(ds.head, /^DD Expiry/i), kTC = col(ds.head, /^Target Close/i);
+      const ev = [];
+      D.forEach(r => [[kDD, "DD expiry"], [kTC, "close"]].forEach(([k, l]) => { const d = k && parseDate(r[k]); if (d && d >= T0) ev.push({ n: r._label, l, d }); }));
+      ev.sort((p, q) => p.d - q.d);
+      const kU = col(ds.head, /^Units$/i);
+      pts.push(`Pipeline: ${b(n_(D.length, "deal"))}, ${esc(DT[kU] || "—")} units, ${money(num(DT[kB]))} budget, ${money(num(DT[kE]))} equity${ev.length ? `; next ${esc(ev[0].n)} ${ev[0].l} ${b(mdy(ev[0].d))}` : ""}.`);
+    }
+
+    const tp = $("thirdPartySummaryTable"), side = [];
+    if (tp) {
+      const grp = id => [...tp.querySelectorAll(`tr.ps-property-row[data-parent="${id}"]`)].map(r => txt(r.cells[0])).filter(t => !blank(t)).length;
+      const a = grp("tp-active"), u = grp("tp-upcoming");
+      if (a || u) side.push(`3rd party: ${int(a)} active, ${int(u)} upcoming`);
+    }
+    const rs = readTable($("retailSummaryTable")), R = dataRows(rs);
+    if (R.length) { const RT = rs.rows.find(r => r._total) || {}; side.push(`Retail: ${n_(R.length, "project")}, ${money(num(RT[col(rs.head, /^TDC$/i)]))} TDC`); }
+    if (side.length) pts.push(end(side.join("; ")));
+
+    if (!lede) {
+      if (!pts.length) return card("Portfolio Summary", "Reading the portfolio tables…", [], "Still Loading", "");
+      lede = "The Portfolio Summary table hasn't loaded yet.";
+    }
+    const dates = badgeDates(["portfolioSummaryCardWrap", "developmentSummaryCardWrap", "thirdPartySummaryCardWrap", "retailSummaryCardWrap"].map($).filter(Boolean));
+    return card("Portfolio Summary", lede, pts.slice(0, 6), "", dateLine(dates));
+  }
+
+  /* ============================================================
+     DVP REPORT (hidden from the menu today; ready if it returns)
+     ============================================================ */
+  function dvpStory() {
+    const secs = [...document.querySelectorAll("#dvpReportContent .dvp-accordion-section")];
+    if (!secs.length) return null;
+    const live = secs.filter(s => [...s.querySelectorAll("td.excel-number")].some(td => !blank(txt(td)))).map(s => txt(s.querySelector(".dvp-accordion-title")));
+    const lede = `${b(n_(secs.length, "development property", "development properties"))}. ${live.length ? `${b(int(live.length))} with live figures.` : "None have live figures yet."}`;
+    return card("DVP Report", lede, live.length ? [`Live now: ${more(live, 6, esc)}.`] : [], "", "Read from the cards on this page");
+  }
+
+  /* ============================================================
+     RENDER + WATCH
+     ============================================================ */
+  const shown = el => !!(el && el.style.display !== "none" && getComputedStyle(el).display !== "none");
+  function renderDashboard() {
+    const root = $("projectContent"); if (!shown(root)) return;
+    const k = selector.value || "tgcportfolio";
+    let html = null;
+    try { html = (k === "tgcportfolio" || !projects[k]) ? coverStory() : projectStory(k); } catch (e) { console.error("[EG story]", e); }
+    place(root, ".project-header", html);
+  }
+  function renderPortfolio() {
+    const root = $("portfolioSummaryContent"); if (!shown(root)) return;
+    let html = null; try { html = portfolioStory(); } catch (e) { console.error("[EG story]", e); }
+    place(root, ".ps-project-header", html);
+  }
+  function renderDVP() {
+    const root = $("dvpReportContent"); if (!shown(root)) return;
+    let html = null; try { html = dvpStory(); } catch (e) { console.error("[EG story]", e); }
+    place(root, ".dvp-project-header", html);
+  }
+
+  const timers = {};
+  const later = (id, fn, ms = 300) => { clearTimeout(timers[id]); timers[id] = setTimeout(fn, ms); };
+  const storyOnly = m => {
+    const t = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+    if (t && t.closest && t.closest(".ap-story")) return true;
+    const ns = [...m.addedNodes, ...m.removedNodes];
+    return ns.length > 0 && ns.every(n => n.nodeType === 1 && n.classList && n.classList.contains("ap-story"));
+  };
+
+  function watchDashboard() {
+    const root = $("projectContent"); if (!root) return;
+    new MutationObserver(ms => {
+      let any = false, nav = false;
+      for (const m of ms) {
+        if (storyOnly(m)) continue;
+        const t = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        if (!t || !t.closest) continue;
+        any = true;
+        if (m.type === "childList" && t.closest(".project-header h2")) { navId++; fresh = new Set(); nav = true; continue; }  // a navigation
+        if (m.type !== "childList") continue;
+        const c = t.closest(CARD_SEL), data = t.closest("table, ul, ol, .excel-table-wrap, .excel-table-wrapper");
+        if (c && data && c.contains(data)) fresh.add(c.id);
+      }
+      if (nav) { clearTimeout(timers.dash); renderDashboard(); }   // swap out the last page's summary at once
+      if (any) later("dash", renderDashboard);
+    }).observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["style", "class"] });
+    renderDashboard();
+  }
+  function watchPage(id, fn) {
+    const root = $(id); if (!root) return;
+    new MutationObserver(ms => { if (ms.some(m => !storyOnly(m))) later(id, fn); })
+      .observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class"] });
+    fn();
+  }
+  /* The project loading overlay lives on <body>; when it lifts, refresh the flag */
+  new MutationObserver(() => later("dash", renderDashboard)).observe(document.body, { childList: true });
+
+  function init() {
+    watchDashboard();
+    watchPage("portfolioSummaryContent", renderPortfolio);
+    watchPage("dvpReportContent", renderDVP);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
+
+  window.EGStory = { render: () => { renderDashboard(); renderPortfolio(); renderDVP(); } };
+})();
+</script>
+
 </body>
 </html>
