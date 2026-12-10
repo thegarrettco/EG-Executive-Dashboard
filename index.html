@@ -18192,11 +18192,11 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
     }
 
     if (!lede) {
-      if (!P.length && !J.length) return card("Portfolio Overview", "Reading this week's portfolio figures…", pts, "Still Loading", "");
+      if (!P.length && !J.length) return card("Portfolio Overview", "Reading this week's portfolio figures…", pts, "", "");   // no Still Loading tag on the home page
       lede = "Profit figures aren't on the page yet.";
     }
     const dates = badgeDates(["coverProjectHealthSummaryCard", "coverCACVarianceOverviewCard", "coverPortfolioLeasingUpdateCard"].filter(ok).map($));
-    return card("Portfolio Overview", lede, pts.slice(0, 6), loading ? "Still Loading" : "", dateLine(dates));
+    return card("Portfolio Overview", lede, pts.slice(0, 6), "", dateLine(dates));   // Entrata is slow; no tag here, the leasing line says it's loading
   }
 
   /* ============================================================
