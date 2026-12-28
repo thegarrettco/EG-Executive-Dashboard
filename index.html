@@ -3159,6 +3159,21 @@ select.dropdown-disabled {
   line-height: 1;
   vertical-align: middle;
 }
+/* Where the section's data comes from */
+#coverPortfolioLeasingUpdateTable .leasing-source-tag {
+  display: inline-block;
+  margin-left: 0.6rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 112, 185, 0.35);
+  color: var(--primary);
+  font-weight: 600;
+  font-size: 0.72em;
+  letter-spacing: 0.2px;
+  vertical-align: middle;
+  white-space: nowrap;
+}
 #coverPortfolioLeasingUpdateTable tr.ps-property-row.ps-collapsed {
   display: none;
 }
@@ -10555,11 +10570,15 @@ const LEASING_MANAGEMENT_SECTIONS = [
   {
     id: "lease-garrett",
     name: "Garrett Residential",
+    short: "Garrett",
+    source: "Entrata",
     properties: ["Knoxville", "Longmont II", "Powers Place", "Vista Highlands"]
   },
   {
     id: "lease-pegasus",
     name: "Pegasus Residential",
+    short: "Pegasus",
+    source: "RealPage",
     properties: ["Garrett Mesa", "Fillmore", "FM Gateway", "Forum II", "Parker II", "Uptown Commons"]
   }
 ];
@@ -10672,12 +10691,12 @@ function renderCoverPortfolioLeasingTable(tableEl, badgeEl, sortableRows, column
     const closed = __leasingCollapsed.has(sec.id);
     return `<tbody class="ps-section-body">
       <tr class="ps-section-header" data-section="${sec.id}">
-        <td class="excel-row-label"><span class="ps-toggle-glyph">${closed ? "+" : "−"}</span>${escapeHtml(sec.name)}</td>
+        <td class="excel-row-label"><span class="ps-toggle-glyph">${closed ? "+" : "−"}</span>${escapeHtml(sec.name)}${sec.source ? `<span class="leasing-source-tag" title="Leasing data comes from ${escapeHtml(sec.source)}">${escapeHtml(sec.source)}</span>` : ""}</td>
         <td colspan="${numericCols}"></td>
       </tr>
       ${sec.rows.map(r => rowHtml(r, `ps-property-row${closed ? " ps-collapsed" : ""}`, ` data-parent="${sec.id}"`)).join("")}
       <tr class="excel-subtotal">
-        <td class="excel-row-label">${escapeHtml(sec.name)} Total / Avg</td>
+        <td class="excel-row-label">${escapeHtml(sec.short || sec.name)} Total / Avg</td>
         ${leasingSectionTotals(sec.rows, numericCols).map(v => `<td class="excel-number" title="${escapeHtml(v)}">${escapeHtml(v)}</td>`).join("")}
       </tr>
       <tr class="excel-divider"><td colspan="${numericCols + 1}"></td></tr>
