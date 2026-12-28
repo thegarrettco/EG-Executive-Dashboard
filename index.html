@@ -9789,10 +9789,11 @@ function renderWeeklyLeasingPerformanceTable(tableEl, totals) {
       label: "Leases Completed",
       value: formatInt(totals.lease_completed)
     },
-    {
+    /* RealPage has no "lease approved" date, so its properties leave this row out */
+    ...(totals.weekStart ? [] : [{
       label: "Leases Approved",
       value: formatInt(totals.lease_approved)
-    }
+    }])
   ];
 
   rows.forEach(row => {
@@ -16890,7 +16891,7 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
       "Applications Completed": formatInt(t.applications_completed),
       "Applications Approved":  formatInt(t.applications_approved),
       "Leases Completed":       formatInt(t.lease_completed),
-      "Leases Approved":        formatInt(t.lease_approved)
+      ...(t.weekStart ? {} : { "Leases Approved": formatInt(t.lease_approved) })
     };
   }
 
