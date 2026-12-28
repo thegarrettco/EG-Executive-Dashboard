@@ -3662,6 +3662,7 @@ select.dropdown-disabled {
     <div class="excel-table-wrap">
       <table class="excel-table" id="coverPortfolioLeasingUpdateTable" aria-label="Portfolio Leasing Update Table"></table>
     </div>
+    <div id="coverPortfolioLeasingNote" style="display:none; margin-top:0.6rem; font-size:0.75rem; color:var(--secondary); opacity:0.8;"></div>
   </div>
 
 
@@ -8382,6 +8383,49 @@ content.addEventListener("click", (e) => {
 const __entrataCache = new Map();
 let __entrataIntervalHandle = null;
 
+/* ============================================================
+   RealPage leasing (properties managed by Pegasus)
+   ------------------------------------------------------------
+   Add a property's key here when it moves from Entrata to RealPage,
+   and add it to RP_PROPS in the Worker. The Worker decides when its
+   RealPage figures are ready. Until then the Box Score keeps the last
+   Entrata figures, labeled as pre-transition.
+   ============================================================ */
+const REALPAGE_PROPERTIES = new Set([
+  "garrettmesa", "fmgateway", "fillmore", "forumii", "parkerii", "uptowncommons"
+]);
+const REALPAGE_CACHE_MS = 5 * 60 * 1000;
+let __realPageLoad = null;   // { ts, promise }
+
+function loadRealPageLeasing() {
+  if (__realPageLoad && (Date.now() - __realPageLoad.ts) < REALPAGE_CACHE_MS) return __realPageLoad.promise;
+  const load = { ts: Date.now() };
+  load.promise = fetch("https://eg-executive-dashboard.bshives.workers.dev/realpage-leasing")
+    .then(res => { if (!res.ok) throw new Error(`RealPage leasing route: HTTP ${res.status}`); return res.json(); })
+    .then(json => json.properties || {});
+  load.promise.catch(() => { if (__realPageLoad === load) __realPageLoad = null; });   // try again next time
+  __realPageLoad = load;
+  return load.promise;
+}
+
+/* null for an Entrata property, otherwise { live, stale, updatedAt, boxScore, weekly } */
+async function realPageLeasingFor(project) {
+  const key = Object.keys(projects).find(k => projects[k] === project);
+  if (!REALPAGE_PROPERTIES.has(key)) return null;
+  return (await loadRealPageLeasing())[key] || { live: false };
+}
+
+/* Where the Box Score on screen came from: "realpage", "pretransition" or "entrata" */
+function leasingSourceOf(key) {
+  if (!REALPAGE_PROPERTIES.has(key)) return "entrata";
+  const rp = __entrataCache.get(`entrata:box_score:${key}`)?.payload?.realPage;
+  return rp ? "realpage" : "pretransition";
+}
+function formatWeekRange(w) {
+  const d = iso => { const [, m, day] = iso.split("-"); return `${+m}/${+day}`; };
+  return `${d(w.weekStart)} - ${d(w.weekEnd)}`;
+}
+
 function safeNumber(v) {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
@@ -8693,7 +8737,7 @@ function clearEntrataPendingOverlay(cardEl) {
    Call this instead of renderLeasingActivityTable() for any
    project that does not have live Entrata data yet.
    ============================================================ */
-function renderLeasingActivityTablePending(tableEl, cardEl, project) {
+function renderLeasingActivityTablePending(tableEl, cardEl, project, message = "Entrata Data Will Be Available When Leasing Begins") {
   if (!tableEl || !project) return;
 
   /* Render full table with dash values so spacing is preserved */
@@ -8727,7 +8771,7 @@ function renderLeasingActivityTablePending(tableEl, cardEl, project) {
     overlay.className = "entrata-pending-overlay";
     overlay.innerHTML = `
       <span class="entrata-pending-label">
-        Entrata Data Will Be Available When Leasing Begins
+        ${escapeHtml(message)}
       </span>
     `;
     cardEl.appendChild(overlay);
@@ -8739,7 +8783,7 @@ function renderLeasingActivityTablePending(tableEl, cardEl, project) {
    items as dashes + pending overlay for properties without
    live Entrata data yet.
    ============================================================ */
-function renderWeeklyLeasingPerformancePending(tableEl, cardEl) {
+function renderWeeklyLeasingPerformancePending(tableEl, cardEl, message = "Entrata Data Will Be Available When Leasing Begins") {
   if (!tableEl) return;
 
   tableEl.innerHTML = "";
@@ -8776,7 +8820,7 @@ function renderWeeklyLeasingPerformancePending(tableEl, cardEl) {
     overlay.className = "entrata-pending-overlay";
     overlay.innerHTML = `
       <span class="entrata-pending-label">
-        Entrata Data Will Be Available When Leasing Begins
+        ${escapeHtml(message)}
       </span>
     `;
     cardEl.appendChild(overlay);
@@ -9651,6 +9695,13 @@ async function loadAssetManagementTrackerFromWorker(project) {
    ============================================================ */
 
 async function fetchWeeklyLeasingPerformance(project) {
+  const realPage = await realPageLeasingFor(project);
+  if (realPage) {
+    return realPage.live
+      ? { status: "complete", totals: realPage.weekly, updatedAt: realPage.updatedAt }
+      : { status: "pending" };   // Entrata only returns zeros for these now
+  }
+
   const propertyGroupIds = project?.weeklyLeasingPerformance?.params?.filters?.property_group_ids;
   const validId = Array.isArray(propertyGroupIds) && propertyGroupIds.length > 0
     && typeof propertyGroupIds[0] === "number"
@@ -9680,6 +9731,7 @@ async function fetchWeeklyLeasingPerformance(project) {
 }
 
 function extractWeeklyLeasingTotals(workerJson) {
+  if (workerJson?.totals) return workerJson.totals;   // RealPage: a missing figure stays a dash
   const rows = workerJson?.rows || [];
 
   const totals = {
@@ -11556,6 +11608,12 @@ function getEntrataBasicAuthHeader(project) {
 }
 
 async function fetchEntrataBoxScore(project) {
+  const realPage = await realPageLeasingFor(project);
+  if (realPage && realPage.live) {
+    /* one property-level row, already totaled by the Worker */
+    return { realPage, response: { result: [{ reportData: { availability: [realPage.boxScore] } }] } };
+  }
+
   const payload = buildEntrataRpcPayload(project);
   if (!payload) throw new Error("Entrata payload missing.");
 
@@ -11572,6 +11630,11 @@ async function fetchEntrataBoxScore(project) {
 
   if (!res.ok) {
     throw new Error(`Entrata Worker error: ${json?.message || text.slice(0, 200)}`);
+  }
+
+  /* no rows means Entrata didn't answer: say so instead of showing zeros */
+  if (!extractAvailabilityRows(json).length) {
+    throw new Error(json?.response?.error?.message || "Entrata returned no Box Score rows");
   }
 
   return json;
@@ -13293,6 +13356,8 @@ try {
 
       const badgeDateStatic = c3.badge || getTodayMDY();
       if (c3Badge) c3Badge.style.display = "none"; // Hide until live data finishes
+      const c3Note = document.getElementById("coverPortfolioLeasingNote");
+      if (c3Note) c3Note.style.display = "none";
 
       renderCoverPortfolioLeasingTable(c3Table, c3Badge, leasingSortableRows, c3.columns, badgeDateStatic, AVG_MARKET_RENT_COL, "desc");
 
@@ -13364,8 +13429,9 @@ try {
           // Spin until it works. Capped at 15 attempts just in case Entrata's servers are literally down.
           let success = false;
           let attempt = 1;
+          const maxAttempts = REALPAGE_PROPERTIES.has(projKey) ? 3 : 15;   // RealPage figures are already stored, so a miss won't clear by waiting
           
-          while (!success && attempt <= 15) {
+          while (!success && attempt <= maxAttempts) {
             try {
               const json  = await fetchEntrataBoxScore(proj);
               const avail = extractAvailabilityRows(json);
@@ -13377,8 +13443,8 @@ try {
               
             } catch (err) {
               console.warn(`[CoverLeasingUpdate] ${projKey} failed attempt ${attempt}. Retrying...`);
-              if (attempt === 15) {
-                console.error(`[CoverLeasingUpdate] Gave up on ${projKey} after 15 attempts. Entrata may be down.`);
+              if (attempt === maxAttempts) {
+                console.error(`[CoverLeasingUpdate] Gave up on ${projKey} after ${maxAttempts} attempts.`);
                 fetchResults.push({ projKey, totals: null });
               } else {
                 // Hard pause for 2.5 seconds to let the API rate limit reset before trying again
@@ -13488,6 +13554,16 @@ try {
           if (c3Badge) {
             c3Badge.style.display = "inline-block";
             c3Badge.textContent = `As of ${getTodayMDY()}`;
+          }
+
+          /* Name the rows that aren't current yet */
+          const oldRows = leasingSortableRows.filter(r => {
+            const m = !r._isTotal && coverLiveInjectMap.find(x => x.pattern.test(r.label));
+            return m && liveDataMap[m.key] && leasingSourceOf(m.key) === "pretransition";
+          }).map(r => r.label);
+          if (c3Note && oldRows.length) {
+            c3Note.textContent = `Pre-transition Entrata data, not current: ${oldRows.join(", ")}. These rows and the total will update once RealPage is connected.`;
+            c3Note.style.display = "block";
           }
         }
       } catch (err) {
@@ -13663,13 +13739,28 @@ const shouldUseEntrata = liveEntrataProperties.has(key) && !!project.entrataBoxS
 
   // Always set badge “in the usual location” for Garrett Mesa.
   if (entrataBadgeEl) {
-    if (shouldUseEntrata) {
+    if (shouldUseEntrata && !REALPAGE_PROPERTIES.has(key)) {
       entrataBadgeEl.style.display = "inline-block";
       entrataBadgeEl.textContent = `As of ${todayMDY}`;
     } else {
       entrataBadgeEl.style.display = "none";
     }
   }
+
+  const LEASING_LOAD_ERROR = "Leasing Data Didn't Load. Refresh to Try Again.";
+
+  /* Title and badge say where the figures come from and how current they are */
+  const updateLeasingBadge = () => {
+    const source = leasingSourceOf(key);
+    const titleEl = document.querySelector("#leasingCard h4");
+    if (titleEl) titleEl.textContent = source === "realpage" ? "RealPage Box Score" : "Entrata Box Score";
+    if (!entrataBadgeEl) return;
+    const rp = __entrataCache.get(`entrata:box_score:${key}`)?.payload?.realPage;
+    entrataBadgeEl.style.display = "inline-block";
+    entrataBadgeEl.textContent = source === "realpage" ? `As of ${formatISOToMDY(rp.updatedAt)}`
+      : source === "pretransition" ? "Pre-Transition Data"
+      : `As of ${todayMDY}`;
+  };
 
   const loadAndRenderEntrataLeasing = async () => {
     /* Clean up any pending overlay left from a previous navigation */
@@ -13693,11 +13784,16 @@ const shouldUseEntrata = liveEntrataProperties.has(key) && !!project.entrataBoxS
         leasingTotals = totals;
       }
 
+      if (selector.value !== key) return true;   // they've moved to another project
       renderLeasingActivityTable(leasingTableEl, project, leasingTotals);
+      updateLeasingBadge();
       return true;
     } catch (err) {
-      console.error("[Entrata] Leasing Activity load failed:", err);
-      renderLeasingActivityTable(leasingTableEl, project, null);
+      console.error("[Leasing] Box Score load failed:", err);
+      if (selector.value === key) {
+        renderLeasingActivityTablePending(leasingTableEl, leasingCardEl, project, LEASING_LOAD_ERROR);
+        if (entrataBadgeEl) entrataBadgeEl.style.display = "none";
+      }
       return false;
     }
   };
@@ -13751,18 +13847,26 @@ try {
 
 const weeklyCard = document.getElementById("weeklyLeasingPerformanceCard");
 const weeklyTable = weeklyCard?.querySelector("table");
+const weeklyBadge = document.getElementById("weeklyLeasingPerformanceBadge");
+if (weeklyBadge) weeklyBadge.textContent = "As of Last Week";
 
 if (shouldUseEntrata) {
   /* Live data path — same properties as Box Score */
   try {
     const weeklyJson = await fetchWeeklyLeasingPerformance(project);
-    const weeklyTotals = extractWeeklyLeasingTotals(weeklyJson);
-    clearEntrataPendingOverlay(weeklyCard);  // ← ADD THIS LINE
-    renderWeeklyLeasingPerformanceTable(weeklyTable, weeklyTotals);
+    if (weeklyJson.status === "error") throw new Error(weeklyJson.message || "Entrata error");
+    if (weeklyJson.status === "pending") {
+      renderWeeklyLeasingPerformancePending(weeklyTable, weeklyCard, "RealPage Data Coming Soon");
+    } else {
+      const weeklyTotals = extractWeeklyLeasingTotals(weeklyJson);
+      clearEntrataPendingOverlay(weeklyCard);
+      renderWeeklyLeasingPerformanceTable(weeklyTable, weeklyTotals);
+      if (weeklyBadge && weeklyTotals.weekStart) weeklyBadge.textContent = `Week of ${formatWeekRange(weeklyTotals)}`;
+    }
     if (weeklyCard) weeklyCard.style.display = "block";
   } catch (err) {
     console.error("Weekly Leasing Performance failed:", err);
-    renderWeeklyLeasingPerformancePending(weeklyTable, weeklyCard);
+    renderWeeklyLeasingPerformancePending(weeklyTable, weeklyCard, "Leasing Data Didn't Load. Refresh to Try Again.");
     if (weeklyCard) weeklyCard.style.display = "block";
   }
 } else if (willHaveEntrata) {
@@ -14577,7 +14681,7 @@ if (!liveAssetManagementProperties.has(key)) {
     if (leasingH4) leasingH4.textContent = "Pipeline Details";
   } else {
     if (notesH4) notesH4.textContent = "Health Notes & Updates";
-    if (leasingH4) leasingH4.textContent = "Entrata Box Score";
+    if (leasingH4) leasingH4.textContent = leasingSourceOf(key) === "realpage" ? "RealPage Box Score" : "Entrata Box Score";
   }
 
   hideProjectLoadingOverlay();
@@ -16826,6 +16930,7 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
       try {
         const json = await fetchWeeklyLeasingPerformance(proj);
         if (json?.status === "error") throw new Error(json.message || "Entrata error");
+        if (json?.status === "pending") return { ts: Date.now(), status: "pending" };
         const entry = { ts: Date.now(), status: json?.status || "complete", totals: extractWeeklyLeasingTotals(json) };
         weeklyCache.set(key, entry);
         return entry;
@@ -16844,9 +16949,13 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
       if (!proj || !proj.entrataBoxScore) { slot.boxScore = { status: "unavailable", reason: "Not configured on the dashboard" }; continue; }
       try {
         const entry = await getBoxScore(key, proj);
-        slot.boxScore = { status: "ok", retrievedAt: new Date(entry.ts).toLocaleString("en-US"), values: formatBoxScore(proj, entry.totals) };
+        const source = leasingSourceOf(key), rp = entry.payload?.realPage;
+        slot.source = source === "realpage" ? "RealPage"
+          : source === "pretransition" ? "Entrata, from before the property moved to Pegasus. Not current."
+          : "Entrata";
+        slot.boxScore = { status: "ok", retrievedAt: new Date(rp ? rp.updatedAt : entry.ts).toLocaleString("en-US"), values: formatBoxScore(proj, entry.totals) };
       } catch {
-        slot.boxScore = { status: "unavailable", reason: "Entrata did not return box score data" };
+        slot.boxScore = { status: "unavailable", reason: "Box score data did not load" };
       }
     }
   }
@@ -16858,16 +16967,18 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
       if (!proj) { slot.weeklyLeasingPerformance = { status: "unavailable", reason: "Not configured on the dashboard" }; continue; }
       try {
         const entry = await getWeekly(key, proj);
+        if (entry.status === "pending") { slot.weeklyLeasingPerformance = { status: "unavailable", reason: "Not available until RealPage is connected" }; continue; }
         slot.weeklyLeasingPerformance = {
           status: "ok",
           retrievedAt: new Date(entry.ts).toLocaleString("en-US"),
+          week: entry.totals.weekStart ? `${entry.totals.weekStart} to ${entry.totals.weekEnd}` : undefined,
           values: formatWeekly(entry.totals),
           note: entry.status === "empty"
             ? "Entrata returned no leasing-agent rows for last week; the dashboard shows these figures as 0."
             : undefined
         };
       } catch {
-        slot.weeklyLeasingPerformance = { status: "unavailable", reason: "Entrata did not return weekly leasing data" };
+        slot.weeklyLeasingPerformance = { status: "unavailable", reason: "Weekly leasing data did not load" };
       }
     }
   }
@@ -16877,7 +16988,7 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
     if (leasingState.promise) return leasingState.promise;
 
     const snap = {
-      reportPeriod: "Entrata 'last week' period, as configured on the dashboard",
+      reportPeriod: "Entrata properties: Entrata's 'last week' period. RealPage properties: Box Score as of retrievedAt, weekly activity for the week shown.",
       properties: {}
     };
     LIVE_ENTRATA.forEach(key => {
@@ -16902,7 +17013,7 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
     const copy = JSON.parse(JSON.stringify(leasingState.partial || { properties: {} }));
     Object.values(copy.properties || {}).forEach(p => {
       ["boxScore", "weeklyLeasingPerformance"].forEach(k => {
-        if (p[k]?.status === "loading") p[k] = { status: "unavailable", reason: "Still loading from Entrata when the question was sent" };
+        if (p[k]?.status === "loading") p[k] = { status: "unavailable", reason: "Still loading when the question was sent" };
       });
     });
     return copy;
@@ -18186,13 +18297,14 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 
     /* Portfolio Leasing Update */
     const lc = $("coverPortfolioLeasingUpdateCard");
-    if (lc && lc.classList.contains("cover-leasing-loading")) { loading = true; pts.push("Leasing: still loading from Entrata."); }
+    if (lc && lc.classList.contains("cover-leasing-loading")) { loading = true; pts.push("Leasing: still loading."); }
     else if (ok("coverPortfolioLeasingUpdateCard")) {
       const lt = readTable($("coverPortfolioLeasingUpdateTable"));
       const kL = col(lt.head, /^Leased %/i), kO = col(lt.head, /^Occupied %/i);
       const L = dataRows(lt).map(r => ({ n: r._label, l: num(r[kL]), raw: r[kL] })).filter(x => fin(x.l)).sort((p, q) => q.l - p.l);
       const TL = lt.rows.find(r => r._total);
-      if (L.length) pts.push(`Leasing: ${b(TL && !blank(TL[kL]) ? esc(TL[kL]) : pct1(L.reduce((s, x) => s + x.l, 0) / L.length))} leased${TL && !blank(TL[kO]) ? `, ${esc(TL[kO])} occupied` : ""} on average; high ${esc(L[0].n)} ${esc(L[0].raw)}, low ${esc(L[L.length - 1].n)} ${esc(L[L.length - 1].raw)}.`);
+      const oldNote = $("coverPortfolioLeasingNote"), old = visible(oldNote);
+      if (L.length) pts.push(`Leasing${old ? " (some pre-transition data)" : ""}: ${b(TL && !blank(TL[kL]) ? esc(TL[kL]) : pct1(L.reduce((s, x) => s + x.l, 0) / L.length))} leased${TL && !blank(TL[kO]) ? `, ${esc(TL[kO])} occupied` : ""} on average; high ${esc(L[0].n)} ${esc(L[0].raw)}, low ${esc(L[L.length - 1].n)} ${esc(L[L.length - 1].raw)}.`);
     }
 
     if (!lede) {
@@ -18304,7 +18416,8 @@ const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
     if (ok("leasingCard") && !pending(lCard)) {
       const l = pairs(lCard.querySelector("table"));
       if (!blank(l["Leased %"])) {
-        let s = `Leasing: ${b(esc(l["Leased %"]))} leased, ${esc(l["Occupied %"] || "—")} occupied`;
+        const old = txt($("entrataBoxScoreBadge")) === "Pre-Transition Data";
+        let s = `Leasing${old ? " (pre-transition, not current)" : ""}: ${b(esc(l["Leased %"]))} leased, ${esc(l["Occupied %"] || "—")} occupied`;
         if (ok("weeklyLeasingPerformanceCard") && !pending(wCard)) {
           const w = pairs(wCard.querySelector("table")), ld = num(w["New Leads"]), lz = num(w["Leases Completed"]);
           if (fin(lz)) s += `; ${fin(ld) && ld > 0 ? `${int(ld)} leads and ` : ""}${n_(lz, "lease")} last week`;
